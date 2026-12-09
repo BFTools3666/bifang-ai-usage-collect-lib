@@ -274,7 +274,9 @@ impl WorkbuddyIndex {
                     .map_err(database_error)?;
             }
         }
+        let mut warning_count = 0_u64;
         for file in prepared.files {
+            warning_count = warning_count.saturating_add(file.checkpoint.missing_session_count);
             if cancellation.is_cancelled() {
                 return Err(source_error());
             }
@@ -364,12 +366,16 @@ impl WorkbuddyIndex {
         };
         let state = SnapshotState {
             coverage: CoverageReport {
-                state: CoverageState::Complete,
+                state: if warning_count == 0 {
+                    CoverageState::Complete
+                } else {
+                    CoverageState::Partial
+                },
                 roots_scanned: root_count,
                 roots_discovered: root_count,
                 permission_denied_count: 0,
                 skipped_count: 0,
-                warning_count: 0,
+                warning_count,
             },
             root_aliases,
         };

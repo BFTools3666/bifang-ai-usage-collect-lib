@@ -27,6 +27,9 @@ pub(super) struct Checkpoint {
     pub parsed_offset: u64,
     pub sequence: u64,
     pub parser_version: u32,
+    /// 已提交完整行中缺少会话标识的用量记录数。
+    #[serde(default)]
+    pub missing_session_count: u64,
 }
 /// 一份已读取或判定未变的文件；重建时先替换其旧事件集合。
 pub(super) struct PreparedFile {
@@ -104,12 +107,15 @@ pub(super) fn prepare_update<C: CancellationSignal + ?Sized>(
             let append = !force_rebuild
                 && compatible
                 && previous.is_some_and(|value| size > value.observed_size);
-            let start = if append {
-                previous
-                    .expect("append requires known source")
-                    .parsed_offset
+            let (start, sequence, previous_missing_sessions) = if append {
+                let checkpoint = previous.expect("append requires known source");
+                (
+                    checkpoint.parsed_offset,
+                    checkpoint.sequence,
+                    checkpoint.missing_session_count,
+                )
             } else {
-                0
+                (0, 0, 0)
             };
             let length = size.checked_sub(start).ok_or_else(source_error)?;
             if length > remaining {
@@ -128,7 +134,7 @@ pub(super) fn prepare_update<C: CancellationSignal + ?Sized>(
                 cancellation,
             )
             .map_err(|_| source_error())?;
-            if report.warning_count > 0 || report.record_budget_exhausted {
+            if report.invalid_row_count > 0 || report.record_budget_exhausted {
                 return Err(source_error());
             }
             records_read += records.len();
@@ -150,12 +156,10 @@ pub(super) fn prepare_update<C: CancellationSignal + ?Sized>(
                     observed_size: size,
                     modified,
                     parsed_offset,
-                    sequence: if append {
-                        previous.expect("append checkpoint").sequence
-                    } else {
-                        0
-                    },
+                    sequence,
                     parser_version: 1,
+                    missing_session_count: previous_missing_sessions
+                        .saturating_add(report.missing_session_count),
                 },
                 records,
                 rebuilt: !append,

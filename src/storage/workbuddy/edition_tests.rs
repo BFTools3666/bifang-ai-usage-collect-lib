@@ -139,6 +139,75 @@ async fn workbuddy_quick_and_full_have_distinct_discovery_scope() {
     );
 }
 
+/// 缺少会话的单条用量只降低覆盖，重开、追加和修正源文件后仍按当前内容计数。
+#[tokio::test]
+async fn workbuddy_missing_session_keeps_valid_usage_across_incremental_refreshes() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let edition = WorkbuddyEdition::Domestic;
+    let project = home
+        .path()
+        .join(edition.directory_name())
+        .join("projects/p");
+    fs::create_dir_all(&project).unwrap();
+    let file = project.join("session.jsonl");
+    let valid = super::super::tests::event("first", 1000, 10);
+    let later = super::super::tests::event("later", 2000, 20);
+    let mut missing: serde_json::Value =
+        serde_json::from_str(&super::super::tests::event("unattributed", 1500, 50)).unwrap();
+    missing.as_object_mut().unwrap().remove("sessionId");
+    fs::write(&file, format!("{valid}{missing}\n{later}")).unwrap();
+
+    async fn refresh(
+        app: &Path,
+        home: &Path,
+        mode: WorkbuddyRefreshMode,
+    ) -> (
+        WorkbuddyIndexOutcome,
+        crate::readers::workbuddy::WorkbuddyUsageInputs,
+    ) {
+        let edition = WorkbuddyEdition::Domestic;
+        let mut index = WorkbuddyIndex::open_edition(app, edition).await.unwrap();
+        let outcome = index
+            .refresh_edition_from_user_home(edition, home, 0, mode, ScanCancellation::new())
+            .await
+            .unwrap();
+        (outcome, index.load_inputs().await.unwrap().unwrap())
+    }
+
+    let mode = WorkbuddyRefreshMode::Incremental;
+    let (_, first) = refresh(app.path(), home.path(), mode).await;
+    assert_eq!(
+        first.records.iter().map(|r| r.total_tokens).sum::<i64>(),
+        36
+    );
+    assert_eq!(first.coverage.state, CoverageState::Partial);
+    assert_eq!(first.coverage.warning_count, 1);
+    let (unchanged, reopened) = refresh(app.path(), home.path(), mode).await;
+    assert_eq!(unchanged.bytes_read, 0);
+    assert_eq!(reopened.coverage.warning_count, 1);
+
+    use std::io::Write;
+    let appended = super::super::tests::event("appended", 3000, 30);
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&file).unwrap(),
+        "{missing}\n{}",
+        appended.trim_end()
+    )
+    .unwrap();
+    let (update, next) = refresh(app.path(), home.path(), mode).await;
+    assert_eq!(update.rebuilt_files, 0);
+    assert_eq!(next.records.len(), 3);
+    assert_eq!(next.coverage.state, CoverageState::Partial);
+    assert_eq!(next.coverage.warning_count, 2);
+
+    fs::write(&file, valid).unwrap();
+    let (_, corrected) = refresh(app.path(), home.path(), mode).await;
+    assert_eq!(corrected.records.len(), 1);
+    assert_eq!(corrected.coverage.state, CoverageState::Complete);
+    assert_eq!(corrected.coverage.warning_count, 0);
+}
+
 /// 畸形内容的来源仍出现在根表，保存的计量与旧共享库不会被覆盖。
 #[tokio::test]
 async fn workbuddy_failed_index_keeps_independent_discoveries_and_previous_publication() {

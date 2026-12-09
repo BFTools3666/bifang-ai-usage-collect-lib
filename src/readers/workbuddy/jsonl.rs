@@ -111,6 +111,8 @@ enum LineOutcome {
     Usage(Box<WorkbuddyUsageEventRecord>),
     /// 普通消息、工具事件等与用量无关的行，静默忽略。
     Ignored,
+    /// 用量有效但没有可归属的会话，只跳过该行并标记部分覆盖。
+    MissingSession,
     /// 格式、时间、身份或用量字段不合法；只计数，不携带文件名或记录正文。
     Warning,
 }
@@ -156,7 +158,9 @@ pub(crate) fn read_project_usage<C: WorkbuddyCancellation + ?Sized>(
             cancellation,
         ) {
             Ok(report) => {
-                warning_count = warning_count.saturating_add(report.warning_count);
+                warning_count = warning_count
+                    .saturating_add(report.invalid_row_count)
+                    .saturating_add(report.missing_session_count);
                 budget_exhausted |= report.record_budget_exhausted;
             }
             Err(_) => {
@@ -241,8 +245,10 @@ pub(crate) struct ProjectStreamReport {
     /// 尚未换行的尾部字节数。
     #[cfg(feature = "storage")]
     pub(crate) trailing_bytes: u64,
-    /// 本文件解析中遇到的警告行数。
-    pub(crate) warning_count: u64,
+    /// 无法安全解析或计量的行数。
+    pub(crate) invalid_row_count: u64,
+    /// 已校验用量但缺少会话标识的完整行数。
+    pub(crate) missing_session_count: u64,
     /// 记录数是否触及上限而提前停止。
     pub(crate) record_budget_exhausted: bool,
 }
@@ -255,7 +261,8 @@ pub(crate) fn parse_project_stream<C: WorkbuddyCancellation + ?Sized>(
     records: &mut Vec<WorkbuddyUsageEventRecord>,
     cancellation: &C,
 ) -> std::io::Result<ProjectStreamReport> {
-    let mut warning_count = 0_u64;
+    let mut invalid_row_count = 0_u64;
+    let mut missing_session_count = 0_u64;
     let mut record_budget_exhausted = false;
     let progress = read_jsonl_records(
         reader,
@@ -271,7 +278,10 @@ pub(crate) fn parse_project_stream<C: WorkbuddyCancellation + ?Sized>(
             match outcome {
                 LineOutcome::Usage(record) => records.push(*record),
                 LineOutcome::Ignored => {}
-                LineOutcome::Warning => warning_count = warning_count.saturating_add(1),
+                LineOutcome::MissingSession => {
+                    missing_session_count = missing_session_count.saturating_add(1);
+                }
+                LineOutcome::Warning => invalid_row_count = invalid_row_count.saturating_add(1),
             }
             if records.len() >= MAX_USAGE_RECORDS {
                 record_budget_exhausted = true;
@@ -288,7 +298,8 @@ pub(crate) fn parse_project_stream<C: WorkbuddyCancellation + ?Sized>(
         committed_bytes: progress.committed_bytes,
         #[cfg(feature = "storage")]
         trailing_bytes: progress.trailing_bytes,
-        warning_count,
+        invalid_row_count,
+        missing_session_count,
         record_budget_exhausted,
     })
 }
@@ -311,9 +322,6 @@ fn classify_event(
     if Timestamp::from_millisecond(timestamp).is_err() {
         return LineOutcome::Warning;
     }
-    let Some(session_id) = nonempty(event.session_id.as_deref()) else {
-        return LineOutcome::Warning;
-    };
     let Some(message_id) = nonempty(provider.message_id.as_deref()) else {
         return LineOutcome::Warning;
     };
@@ -321,6 +329,10 @@ fn classify_event(
         validated_usage(&usage)
     else {
         return LineOutcome::Warning;
+    };
+
+    let Some(session_id) = nonempty(event.session_id.as_deref()) else {
+        return LineOutcome::MissingSession;
     };
 
     let project_seed = nonempty(event.cwd.as_deref()).unwrap_or(&source.project_key_material);
